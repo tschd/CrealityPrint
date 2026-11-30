@@ -360,6 +360,7 @@ private:
     bool            is_privacy_checked() { return m_privacy_checked;}
     bool            m_privacy_checked { false }; // true if user has accepted the privacy policy
     HttpServer*     get_server() { return &m_http_server;}
+    bool            is_closing() const { return m_is_closing; } // creality-mcp automation
     std::map<std::string, bool> test_url_state;
     void            reinit_downloader();
 

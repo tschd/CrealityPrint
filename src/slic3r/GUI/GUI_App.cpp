@@ -4,6 +4,7 @@
 #include "boost/filesystem/operations.hpp"
 #include "libslic3r/Technologies.hpp"
 #include "GUI_App.hpp"
+#include "AutomationApi.hpp"
 #include "BaseColorSpectraCache.hpp"
 #include "OfficialMaterialColorCache.hpp"
 #include "slic3r/Utils/Http.hpp"
@@ -11986,8 +11987,11 @@ void GUI_App::stop_sync_user_preset()
 
 void GUI_App::start_http_server()
 {
-    if (!m_http_server.is_started())
+    if (!m_http_server.is_started()) {
         m_http_server.start();
+        if (m_http_server.is_started())
+            AutomationApi::init_server(); // creality-mcp automation
+    }
 }
 void GUI_App::stop_http_server()
 {

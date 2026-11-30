@@ -13,6 +13,7 @@
 #include <string>
 #include <set>
 #include <memory>
+#include <functional>
 #include "buildinfo.h"
 
 #ifdef CUSTOMIZED
@@ -95,6 +96,8 @@ public:
     void stop();
     void set_request_handler(const std::function<std::shared_ptr<Response>(const std::string&)>& m_request_handler);
     int get_port() { return port; }
+    // creality-mcp automation: run fn on the http_server thread. GUI thread only.
+    void post(std::function<void()> fn);
     static std::shared_ptr<Response> bbl_auth_handle_request(const std::string& url);
     static std::shared_ptr<Response> creality_handle_request(const std::string& url);
     
@@ -140,6 +143,7 @@ class session : public std::enable_shared_from_this<session>
     void read_first_line();
     void read_next_line();
     void read_body();
+    void read_automation(); // creality-mcp automation
 
     void sendFrame(const boost::system::error_code &ec,boost::asio::ip::tcp::socket &socket,bool is_rtsp=false);
 
