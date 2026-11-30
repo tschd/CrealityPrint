@@ -28,8 +28,13 @@ class AutomationApi
 {
 public:
     // GUI thread, one time, after the HTTP server started. Reads the switch.
+    // Makes the token and writes <data_dir()>/automation.json.
     static void init_server();
     static bool enabled();
+    // GUI thread, after the plater exists: the status snapshot and its events.
+    static void init_gui();
+    // GUI thread, at exit: deletes automation.json, stops the timer.
+    static void shutdown();
 
     // http_server thread. Never waits for the GUI thread.
     static void handle(const AutomationRequest& request, boost::asio::io_service& io, AutomationReply reply);

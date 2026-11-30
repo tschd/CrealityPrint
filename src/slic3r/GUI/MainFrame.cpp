@@ -1,4 +1,5 @@
 #include "MainFrame.hpp"
+#include "AutomationApi.hpp"
 #include "ParameterSwitchTrace.hpp"
 
 #include <wx/colour.h>
@@ -327,6 +328,7 @@ MainFrame::MainFrame()
 
     // initialize tabpanel and menubar
     init_tabpanel();
+    AutomationApi::init_gui(); // creality-mcp automation
     if (wxGetApp().is_gcode_viewer())
         init_menubar_as_gcodeviewer();
     else
