@@ -602,11 +602,38 @@ void on_process_completed(Slic3r::SlicingProcessCompletedEvent& evt)
             plate = s_snapshot.slice.plate;
         }
         const json stats = finished ? slice_stats(plate) : json::object();
+        // A printer that is not a Bambu printer exports in finalize_gcode(), which
+        // sends no EVT_EXPORT_FINISHED (BackgroundSlicingProcess.cpp:342): the end of
+        // the process is the end of the export.
+        std::string export_path;
+        {
+            std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+            if (s_snapshot.exported.state == "running")
+                export_path = s_snapshot.exported.path;
+        }
+        boost::system::error_code ec;
+        unsigned long long        export_size = 0;
+        bool                      export_file = false;
+        if (finished && !export_path.empty()) {
+            const boost::filesystem::path file(boost::nowide::widen(export_path));
+            export_file = boost::filesystem::is_regular_file(file, ec);
+            if (export_file)
+                export_size = boost::filesystem::file_size(file, ec);
+        }
         {
             std::lock_guard<std::mutex> lock(s_snapshot_mutex);
             JobState& ex = s_snapshot.exported;
             if (ex.state == "running" && !finished)
                 ex.fail(cancelled ? "cancelled" : message);
+            else if (ex.state == "running" && finished) {
+                if (export_file) {
+                    ex.state   = "done";
+                    ex.percent = 100;
+                    ex.result  = {{"path", ex.path}, {"size", ec ? 0ULL : export_size}};
+                } else {
+                    ex.fail("The export ended, but the file does not exist.");
+                }
+            }
             JobState& sl = s_snapshot.slice;
             if (sl.state == "running") {
                 if (finished) {
