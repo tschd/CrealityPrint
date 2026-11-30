@@ -81,8 +81,8 @@ function Start-Fork {
 
 # The visible windows of the fork, read in TS's desktop session (SSH runs in session 0).
 function Window-Titles {
-  $list = "$work	itles.txt"
-  $ps = "$work	itles.ps1"
+  $list = "$work\titles.txt"
+  $ps = "$work\titles.ps1"
   Remove-Item $list -ErrorAction SilentlyContinue
   @'
 Add-Type @"
