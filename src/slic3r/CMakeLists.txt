@@ -491,6 +491,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/DeviceImageProxy.cpp
     GUI/HttpServer.hpp
     GUI/HttpServer.cpp
+    GUI/AutomationApi.hpp
+    GUI/AutomationApi.cpp
     Config/Snapshot.cpp
     Config/Snapshot.hpp
     Config/Version.cpp

@@ -1,6 +1,8 @@
 #include "HttpServer.hpp"
 #include "DeviceImageProxy.hpp"
 #include "PrinterCoverRoute.hpp"
+#include "AutomationApi.hpp"
+#include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
 #include "GUI_App.hpp"
 #include "libslic3r/Thread.hpp"
@@ -132,6 +134,65 @@ void session::read_body()
                [this, self](const boost::beast::error_code& e, std::size_t s) { server.stop(self); });
 }
 
+// creality-mcp automation: /automation/ requests get the method, the headers
+// and the body. All other URLs keep the old path.
+void session::read_automation()
+{
+    auto self(shared_from_this());
+    auto request    = std::make_shared<AutomationRequest>();
+    request->method = headers.method;
+    request->url    = headers.get_url();
+    for (const auto& h : headers.headers) {
+        const std::string name = boost::algorithm::to_lower_copy(boost::algorithm::trim_copy(h.first));
+        if (!name.empty())
+            request->headers[name] = boost::algorithm::trim_copy(h.second);
+    }
+    AutomationReply reply = [this, self](int status, const std::string& body) {
+        write_response(AutomationApi::http_response(status, body));
+    };
+
+    std::size_t length = 0;
+    const auto  it     = request->headers.find("content-length");
+    if (it == request->headers.end()) {
+        if (request->method == "POST") {
+            reply(411, AutomationApi::error_json("length_required", "A POST needs a content-length header."));
+            return;
+        }
+    } else {
+        const std::string& value = it->second;
+        if (value.empty() || value.size() > 9 || value.find_first_not_of("0123456789") != std::string::npos) {
+            reply(411, AutomationApi::error_json("length_required", "The content-length header is not a number."));
+            return;
+        }
+        length = std::stoul(value);
+        if (length > 1048576) {
+            reply(413, AutomationApi::error_json("too_large", "The body is larger than 1 MB."));
+            return;
+        }
+    }
+
+    auto finish = [this, self, request, reply, length]() {
+        request->body.resize(length);
+        if (length > 0) {
+            std::istream stream{&buff};
+            stream.read(&request->body[0], std::streamsize(length));
+        }
+        AutomationApi::handle(*request, server.io_service, reply);
+    };
+    // async_read_until can leave a part of the body in buff.
+    if (buff.size() >= length) {
+        finish();
+        return;
+    }
+    async_read(socket, buff, boost::asio::transfer_exactly(length - buff.size()),
+               [this, self, finish](const boost::beast::error_code& e, std::size_t) {
+                   if (!e)
+                       finish();
+                   else if (e != boost::asio::error::operation_aborted)
+                       server.stop(self);
+               });
+}
+
 void session::read_next_line()
 {
     auto self(shared_from_this());
@@ -145,6 +206,10 @@ void session::read_next_line()
             headers.on_read_header(line);
 
             if (line.length() == 0) {
+                if (headers.get_url().rfind("/automation/", 0) == 0) {
+                    read_automation(); // creality-mcp automation
+                    return;
+                }
                 if (headers.content_length() == 0) {
                     std::cout << "Request received: " << headers.method << " " << headers.get_url();
                     if (headers.method == "OPTIONS") {
@@ -433,6 +498,14 @@ void HttpServer::start()
             start_http_server = false;
         }
     });
+}
+
+// creality-mcp automation. GUI thread only: stop() runs on the same thread,
+// so server_ cannot go away during this call.
+void HttpServer::post(std::function<void()> fn)
+{
+    if (server_)
+        boost::asio::post(server_->io_service, std::move(fn));
 }
 
 void HttpServer::stop()
