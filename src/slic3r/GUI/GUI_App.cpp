@@ -2623,6 +2623,7 @@ GUI_App::GUI_App(bool enable_test /*= false*/)
 void GUI_App::shutdown()
 {
     BOOST_LOG_TRIVIAL(info) << "GUI_App::shutdown enter";
+    AutomationApi::shutdown(); // creality-mcp automation
 
 	if (m_removable_drive_manager) {
 		removable_drive_manager()->shutdown();
