@@ -12,6 +12,7 @@
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <vector>
@@ -159,24 +160,49 @@ bool path_in_job_root(const std::string& raw, boost::filesystem::path& out, std:
         why = "The path is empty.";
         return false;
     }
-    if (raw.compare(0, 2, "\\\\") == 0 || raw.compare(0, 2, "//") == 0) {
+    // No file-system call before the lexical checks: a UNC path would make
+    // Windows contact the named server.
+    std::string normal = raw;
+    std::replace(normal.begin(), normal.end(), '/', '\\');
+    if (normal.size() < 4 || normal.compare(0, 2, "\\\\") == 0) {
         why = "UNC and device paths are refused.";
         return false;
     }
-    const fs::path given(boost::nowide::widen(raw));
-    if (!given.is_absolute()) {
-        why = "The path must be absolute.";
+    const bool drive_letter = ((normal[0] >= 'A' && normal[0] <= 'Z') || (normal[0] >= 'a' && normal[0] <= 'z')) &&
+                              normal[1] == ':' && normal[2] == '\\';
+    if (!drive_letter || normal.find(':', 2) != std::string::npos) {
+        why = "The path must start with a drive letter, with no other colon.";
         return false;
     }
+    const fs::path given(boost::nowide::widen(normal));
     for (const fs::path& part : given) {
-        if (part == "..") {
-            why = "A path with .. is refused.";
+        if (part == ".." || part == ".") {
+            why = "A path with . or .. is refused.";
             return false;
         }
     }
     const fs::path root = job_root();
+    if (root.empty()) {
+        why = "The job root is not known.";
+        return false;
+    }
+    // Lexical: the given path has the job root as its first parts (no case).
+    {
+        auto root_it  = root.begin();
+        auto given_it = given.begin();
+        for (; root_it != root.end(); ++root_it, ++given_it) {
+            if (given_it == given.end() || !boost::algorithm::iequals(root_it->wstring(), given_it->wstring())) {
+                why = "The path is outside the job root.";
+                return false;
+            }
+        }
+        if (given_it == given.end()) {
+            why = "The path is the job root itself.";
+            return false;
+        }
+    }
     boost::system::error_code ec;
-    if (root.empty() || !fs::is_directory(root, ec)) {
+    if (!fs::is_directory(root, ec)) {
         why = "The job root does not exist.";
         return false;
     }
