@@ -727,6 +727,25 @@ bool project_3mf_safe(const boost::filesystem::path& file, std::string& why)
     return safe;
 }
 
+// GUI thread. True when the active config has a post_process script. The file
+// check of a 3MF can miss a script (another entry name, an embedded preset), so
+// slice and export check the config that the window really uses.
+bool active_post_process()
+{
+    const DynamicPrintConfig config = wxGetApp().preset_bundle->full_config();
+    if (const auto* pp = config.option<ConfigOptionStrings>("post_process"))
+        for (const std::string& line : pp->values)
+            if (!boost::algorithm::trim_copy(line).empty())
+                return true;
+    return false;
+}
+
+bool model_extension(const boost::filesystem::path& path)
+{
+    static const std::set<std::string> allowed = {".stl", ".obj", ".3mf", ".step", ".stp"};
+    return allowed.count(boost::algorithm::to_lower_copy(path.extension().string())) != 0;
+}
+
 GuiResult action_models(const std::vector<std::string>& paths, bool new_project)
 {
     GuiResult blocked;
@@ -741,6 +760,8 @@ GuiResult action_models(const std::vector<std::string>& paths, bool new_project)
         boost::system::error_code ec;
         if (!boost::filesystem::is_regular_file(path, ec))
             return fail(400, "bad_path", "The file does not exist.");
+        if (!model_extension(path))
+            return fail(400, "bad_path", "The file type must be .stl, .obj, .3mf, .step or .stp.");
         if (boost::algorithm::iequals(path.extension().string(), ".3mf") && !project_3mf_safe(path, why))
             return fail(400, "post_process", why);
         checked.push_back(path);
@@ -940,6 +961,8 @@ GuiResult action_slice(int plate_index)
         return fail(400, "bad_request", "No plate has the index " + std::to_string(plate_index) + ".");
     if (plate->get_objects_on_this_plate().empty())
         return fail(409, "empty_plate", "The plate has no object.");
+    if (active_post_process())
+        return fail(409, "post_process", "The active settings have a post_process script. TS removes it first.");
     plater->select_plate(plate_index);
     {
         std::lock_guard<std::mutex> lock(s_snapshot_mutex);
@@ -977,6 +1000,8 @@ GuiResult action_export(int plate_index, const std::string& raw_path)
     PartPlate* plate = list.get_plate(plate_index);
     if (plate == nullptr)
         return fail(400, "bad_request", "No plate has the index " + std::to_string(plate_index) + ".");
+    if (active_post_process())
+        return fail(409, "post_process", "The active settings have a post_process script. TS removes it first.");
     plater->select_plate(plate_index);
     if (!plate->is_slice_result_ready_for_export())
         return fail(409, "not_sliced", "The plate has no sliced result to export. Slice it first.");
