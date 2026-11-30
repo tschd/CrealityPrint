@@ -1147,10 +1147,16 @@ void AutomationApi::init_server()
 {
     const bool on = wxGetApp().app_config != nullptr && wxGetApp().app_config->get_bool("automation_api");
     BOOST_LOG_TRIVIAL(info) << "automation: api is " << (on ? "on" : "off");
-    if (!on)
+    const std::string session_file = data_dir() + "/automation.json";
+    if (!on) {
+        // A crash or a hard stop leaves the file of the last run: a client must
+        // not find an old port and token while the switch is off.
+        boost::system::error_code ec;
+        boost::filesystem::remove(boost::filesystem::path(boost::nowide::widen(session_file)), ec);
         return;
+    }
     s_token        = make_token();
-    s_session_file = data_dir() + "/automation.json";
+    s_session_file = session_file;
     const json session = {{"port", wxGetApp().get_server()->get_port()}, {"token", s_token},
                           {"pid", static_cast<unsigned long>(wxGetProcessId())}, {"version", CREALITYPRINT_VERSION}};
     if (!write_session_file(s_session_file, session)) {
