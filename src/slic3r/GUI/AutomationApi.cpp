@@ -16,13 +16,21 @@
 #include <memory>
 #include <vector>
 
+#include <boost/algorithm/string.hpp>
+#include <boost/filesystem/operations.hpp>
 #include <boost/filesystem/path.hpp>
+#include <boost/nowide/convert.hpp>
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
 
 #include <wx/dialog.h>
 #include <wx/timer.h>
+#include <wx/utils.h>
 #include <wx/window.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace Slic3r { namespace GUI {
 
@@ -120,6 +128,141 @@ void run_on_gui(boost::asio::io_service& io, AutomationReply reply, GuiFn fn, bo
     });
 }
 
+// The job root: %LOCALAPPDATA%\creality-mcp\jobs. Empty when it is not known.
+boost::filesystem::path job_root()
+{
+    wxString base;
+    if (!wxGetEnv("LOCALAPPDATA", &base) || base.empty())
+        return boost::filesystem::path();
+    return boost::filesystem::path(base.ToStdWstring()) / "creality-mcp" / "jobs";
+}
+
+bool is_link(const boost::filesystem::path& p)
+{
+#ifdef _WIN32
+    const DWORD attributes = ::GetFileAttributesW(p.wstring().c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        return true;
+#endif
+    boost::system::error_code ec;
+    return boost::filesystem::is_symlink(boost::filesystem::symlink_status(p, ec));
+}
+
+// Accepts only a path inside the job root (spec, Endpoints, "Paths"): no
+// UNC or device path, no "..", no junction or symlink below the root, and
+// the canonical path stays inside the root (compare without case).
+// raw is UTF-8. Returns false and sets why when the path is refused.
+bool path_in_job_root(const std::string& raw, boost::filesystem::path& out, std::string& why)
+{
+    namespace fs = boost::filesystem;
+    if (raw.empty() || raw.find('\0') != std::string::npos) {
+        why = "The path is empty.";
+        return false;
+    }
+    if (raw.compare(0, 2, "\\\\") == 0 || raw.compare(0, 2, "//") == 0) {
+        why = "UNC and device paths are refused.";
+        return false;
+    }
+    const fs::path given(boost::nowide::widen(raw));
+    if (!given.is_absolute()) {
+        why = "The path must be absolute.";
+        return false;
+    }
+    for (const fs::path& part : given) {
+        if (part == "..") {
+            why = "A path with .. is refused.";
+            return false;
+        }
+    }
+    const fs::path root = job_root();
+    boost::system::error_code ec;
+    if (root.empty() || !fs::is_directory(root, ec)) {
+        why = "The job root does not exist.";
+        return false;
+    }
+    const fs::path canonical_root = fs::weakly_canonical(root, ec);
+    if (ec) {
+        why = "The job root cannot be resolved.";
+        return false;
+    }
+    const fs::path canonical = fs::weakly_canonical(given, ec);
+    if (ec) {
+        why = "The path cannot be resolved.";
+        return false;
+    }
+    auto       root_it = canonical_root.begin();
+    auto       path_it = canonical.begin();
+    fs::path   walked;
+    for (; root_it != canonical_root.end(); ++root_it, ++path_it) {
+        if (path_it == canonical.end() || !boost::algorithm::iequals(root_it->wstring(), path_it->wstring())) {
+            why = "The path is outside the job root.";
+            return false;
+        }
+        walked /= *path_it;
+    }
+    if (path_it == canonical.end()) {
+        why = "The path is the job root itself.";
+        return false;
+    }
+    // No link in the part below the root.
+    for (; path_it != canonical.end(); ++path_it) {
+        walked /= *path_it;
+        if (is_link(walked)) {
+            why = "A junction or a symlink in the path is refused.";
+            return false;
+        }
+    }
+    // The same walk on the path as given: weakly_canonical can resolve a link away.
+    {
+        fs::path below = root;
+        auto     given_it = given.begin();
+        for (auto it = root.begin(); it != root.end() && given_it != given.end(); ++it)
+            ++given_it;
+        for (; given_it != given.end(); ++given_it) {
+            below /= *given_it;
+            if (is_link(below)) {
+                why = "A junction or a symlink in the path is refused.";
+                return false;
+            }
+        }
+    }
+    out = canonical;
+    return true;
+}
+
+// http_server thread. Guards that hold before the token of task 3 exists:
+// a web page in a browser on this machine can reach the loopback port.
+// Returns false after it sent the reply.
+bool request_allowed(const AutomationRequest& request, const AutomationReply& reply)
+{
+    // A browser sends Origin on each cross-origin POST.
+    if (request.headers.count("origin") != 0) {
+        reply(403, AutomationApi::error_json("forbidden", "A request with an Origin header is refused."));
+        return false;
+    }
+    // DNS rebinding: the Host of a rebound name is not the loopback name.
+    const auto host_it = request.headers.find("host");
+    std::string host   = host_it == request.headers.end() ? std::string() : host_it->second;
+    host               = host.substr(0, host.find(':'));
+    if (host != "127.0.0.1" && host != "localhost") {
+        reply(403, AutomationApi::error_json("forbidden", "The Host header must be 127.0.0.1 or localhost."));
+        return false;
+    }
+    // A cross-origin page cannot send this content type without a preflight.
+    if (request.method == "POST") {
+        const auto type_it = request.headers.find("content-type");
+        if (type_it == request.headers.end() || !boost::algorithm::istarts_with(type_it->second, "application/json")) {
+            reply(400, AutomationApi::error_json("bad_request", "A POST needs content-type application/json."));
+            return false;
+        }
+    }
+    if (request.method != "GET" && request.method != "POST") {
+        reply(404, AutomationApi::error_json("not_found", "No such route."));
+        return false;
+    }
+    return true;
+}
+
 // GUI thread only. The scan of GUI_App.cpp (ShowUpdateReady).
 bool modal_open()
 {
@@ -168,8 +311,19 @@ json selected_presets_json()
 
 GuiResult spike_load(const std::vector<std::string>& paths)
 {
+    std::vector<boost::filesystem::path> checked;
+    for (const std::string& raw : paths) {
+        boost::filesystem::path path;
+        std::string             why;
+        if (!path_in_job_root(raw, path, why))
+            return fail(400, "bad_path", why);
+        boost::system::error_code ec;
+        if (!boost::filesystem::is_regular_file(path, ec))
+            return fail(400, "bad_path", "The file does not exist.");
+        checked.push_back(path);
+    }
     Plater*             plater = wxGetApp().plater();
-    std::vector<size_t> loaded = plater->load_files(paths);
+    std::vector<size_t> loaded = plater->load_files(checked);
     json                out    = plates_json();
     out["loaded_count"]        = loaded.size();
     out["modal_after"]         = modal_open();
@@ -256,11 +410,17 @@ GuiResult spike_preset(const std::string& type, const std::string& name, int slo
 
 GuiResult spike_export(const std::string& path)
 {
-    // Spike guard only. Task 4 has the full path check.
-    if (path.find("\\creality-mcp\\jobs\\") == std::string::npos || path.find("..") != std::string::npos)
-        return fail(400, "bad_path", "The path must be inside creality-mcp\\jobs.");
+    boost::filesystem::path checked;
+    std::string             why;
+    if (!path_in_job_root(path, checked, why))
+        return fail(400, "bad_path", why);
+    boost::system::error_code ec;
+    if (!boost::algorithm::iequals(checked.extension().string(), ".gcode"))
+        return fail(400, "bad_path", "The extension must be .gcode.");
+    if (!boost::filesystem::is_directory(checked.parent_path(), ec))
+        return fail(400, "bad_path", "The parent folder does not exist.");
     Plater* plater = wxGetApp().plater();
-    bool    ret    = plater->export_gcode_to_path(boost::filesystem::path(path), false);
+    bool    ret    = plater->export_gcode_to_path(checked, false);
     return ok({{"export_result", ret}, {"modal_after", modal_open()}});
 }
 
@@ -397,6 +557,8 @@ void AutomationApi::handle(const AutomationRequest& request, boost::asio::io_ser
         reply(404, error_json("not_found", "No such route."));
         return;
     }
+    if (!request_allowed(request, reply))
+        return;
 
     std::string path = request.url.substr(0, request.url.find('?'));
     const std::string prefix(ROUTE_PREFIX);
