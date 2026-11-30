@@ -64,16 +64,49 @@ function Start-Fork {
     $s = Read-Session
     if ($p -and $s -and $s.pid -eq $p.Id) {
       $script:port = $s.port
-      # The window builds its tabs after the HTTP server starts: wait for the snapshot.
-      for ($u = 0; $u -lt 60; $u += 2) {
+      # The window builds its tabs after the HTTP server starts, and a start can
+      # show a dialog for a while: wait for a ready snapshot with no dialog.
+      for ($u = 0; $u -lt 180; $u += 2) {
         $r = Call GET status '' $s.token
-        if ($r.code -eq 200 -and ($r.body | ConvertFrom-Json).ready) { return $s }
+        $st = $null; try { $st = $r.body | ConvertFrom-Json } catch {}
+        if ($r.code -eq 200 -and $st.ready -and $st.busy -ne 'modal') { "start: ready with no dialog after ${u} s"; return $s }
         Start-Sleep 2
       }
+      "start: still busy=$($st.busy) after 180 s; windows: $(Window-Titles)"
       return $s
     }
   }
   throw 'The fork did not start in 180 s.'
+}
+
+# The visible windows of the fork, read in TS's desktop session (SSH runs in session 0).
+function Window-Titles {
+  $list = "$work	itles.txt"
+  $ps = "$work	itles.ps1"
+  Remove-Item $list -ErrorAction SilentlyContinue
+  @'
+Add-Type @"
+using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
+public class W {
+  public delegate bool P(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(P p, IntPtr l);
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  public static List<string> List(uint want) {
+    var r = new List<string>();
+    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid);
+      if (pid == want && IsWindowVisible(h)) { var s = new StringBuilder(512); GetWindowText(h, s, 512); r.Add("'" + s.ToString() + "'"); }
+      return true; }, IntPtr.Zero);
+    return r;
+  }
+}
+"@
+'@ + "`n" + "`$p = Get-Process CrealityPrint -ErrorAction SilentlyContinue | Where-Object { `$_.Path -like '$repo*' } | Select-Object -First 1`n" +
+    "if (`$p) { ([W]::List([uint32]`$p.Id) -join ', ') | Set-Content '$list' } else { 'none' | Set-Content '$list' }" | Set-Content $ps
+  Run-Interactive $ps
+  for ($t = 0; $t -lt 20 -and -not (Test-Path $list); $t++) { Start-Sleep 1 }
+  if (Test-Path $list) { Get-Content $list -Raw } else { '(no answer)' }
 }
 
 # Asks the window to close in TS's desktop session (a clean exit), and waits.
@@ -81,7 +114,8 @@ function Close-Fork {
   $close = "$work\close.ps1"
   "Get-Process CrealityPrint -ErrorAction SilentlyContinue | Where-Object { `$_.Path -like '$repo*' } | ForEach-Object { `$_.CloseMainWindow() | Out-Null }" | Set-Content $close
   Run-Interactive $close
-  for ($t = 0; $t -lt 60; $t += 2) { Start-Sleep 2; if (-not (Fork-Process)) { return $true } }
+  for ($t = 0; $t -lt 90; $t += 2) { Start-Sleep 2; if (-not (Fork-Process)) { "close: exit after ${t} s"; return $true } }
+  "close: still running after 90 s; windows: $(Window-Titles)"
   return $false
 }
 
@@ -148,6 +182,8 @@ if ($SwitchOff) {
 
 Stop-Fork
 $s1 = Start-Fork
+$s1 | Where-Object { $_ -is [string] }
+$s1 = @($s1)[-1]
 $script:port  = $s1.port
 $script:token = $s1.token
 "fork pid $($s1.pid) port $($s1.port) version $($s1.version)"
@@ -173,11 +209,15 @@ $missing = @($fields | Where-Object { -not ($st.PSObject.Properties.Name -contai
 Check 'GET status -> 200 with each field' ($r.code -eq 200 -and $missing.Count -eq 0) "got $($r.code), missing: $($missing -join ',')"
 
 # Clean exit, new token, no token in a log.
-$closed = Close-Fork
+$closeOut = @(Close-Fork)
+$closeOut | Where-Object { $_ -is [string] }
+$closed = [bool]($closeOut[-1])
 Check 'clean exit closes the fork' $closed
 Check 'after a clean exit automation.json does not exist' (-not (Session-File))
 if (-not $closed) { Stop-Fork }
 $s2 = Start-Fork
+$s2 | Where-Object { $_ -is [string] }
+$s2 = @($s2)[-1]
 $script:port  = $s2.port
 $script:token = $s2.token
 Check 'the token of the second start differs' ($s2.token -ne $s1.token)
