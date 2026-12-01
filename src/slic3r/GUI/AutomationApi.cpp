@@ -1,5 +1,6 @@
 #include "HttpServer.hpp"
 #include "AutomationApi.hpp"
+#include "AutomationZipCheck.hpp"
 
 #include "GUI_App.hpp"
 #include "MainFrame.hpp"
@@ -738,8 +739,9 @@ bool post_blocked(GuiResult& out)
     return false;
 }
 
-// Refuses a 3MF whose project config has a post_process script: the export
-// of the window runs it (spike 2026-11-30). Returns false and sets why.
+// Refuses a 3MF whose settings entries could hold a post_process script: the
+// export of the window runs it (spike 2026-11-30). The rule is in
+// AutomationZipCheck.hpp (open item #11). Returns false and sets why.
 bool project_3mf_safe(const boost::filesystem::path& file, std::string& why)
 {
     mz_zip_archive zip;
@@ -748,35 +750,7 @@ bool project_3mf_safe(const boost::filesystem::path& file, std::string& why)
         why = "The 3MF cannot be opened.";
         return false;
     }
-    bool       safe  = true;
-    const int  index = mz_zip_reader_locate_file(&zip, "Metadata/project_settings.config", nullptr, 0);
-    if (index >= 0) {
-        size_t size = 0;
-        void*  data = mz_zip_reader_extract_to_heap(&zip, static_cast<mz_uint>(index), &size, 0);
-        if (data == nullptr) {
-            why  = "The project settings of the 3MF cannot be read.";
-            safe = false;
-        } else {
-            const json config = json::parse(std::string(static_cast<const char*>(data), size), nullptr, false);
-            mz_free(data);
-            if (config.is_discarded() || !config.is_object()) {
-                why  = "The project settings of the 3MF are not JSON.";
-                safe = false;
-            } else if (config.contains("post_process")) {
-                const json& pp = config["post_process"];
-                bool        has_script = false;
-                if (pp.is_string())
-                    has_script = !pp.get<std::string>().empty();
-                else if (pp.is_array())
-                    for (const json& line : pp)
-                        has_script = has_script || (line.is_string() && !line.get<std::string>().empty());
-                if (has_script) {
-                    why  = "The 3MF has a post_process script. Remove it before the load.";
-                    safe = false;
-                }
-            }
-        }
-    }
+    const bool safe = zipcheck::configs_safe(zip, why);
     close_zip_reader(&zip);
     return safe;
 }
