@@ -7,7 +7,8 @@
 //   - two or more entries map to metadata/project_settings.config;
 //   - the project config is not one JSON object with unique keys, or sets a
 //     post_process script;
-//   - another metadata/*.config sets a post_process script, or cannot be read as
+//   - another settings entry (metadata/*.config, or an embedded-preset name with
+//     any suffix) sets a post_process script, or cannot be read as
 //     strict JSON with unique keys, DTD-free XML, or comment and `key = value` lines.
 // An entry that is not UTF-8 counts as unreadable. An unread file is not a checked
 // file, so each path that cannot decide refuses.
@@ -18,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -208,6 +210,23 @@ inline bool other_config_scripted(const std::string& raw)
     return false;
 }
 
+// An entry the loader can read as settings: each metadata/*.config, and each name
+// with an embedded-preset prefix, whatever its suffix (bbs_3mf.cpp:2571-2583 match
+// the prefix only).
+inline bool settings_entry(const std::string& name)
+{
+    static const char* const prefixes[] = {"metadata/print_setting_", "metadata/process_settings_",
+                                           "metadata/filament_settings_", "metadata/machine_settings_"};
+    if (name.compare(0, 9, "metadata/") != 0)
+        return false;
+    if (ends_with(name, ".config"))
+        return true;
+    for (const char* p : prefixes)
+        if (name.compare(0, std::strlen(p), p) == 0)
+            return true;
+    return false;
+}
+
 // Runs the check on an open zip reader. Returns false and sets why.
 inline bool configs_safe(mz_zip_archive& zip, std::string& why)
 {
@@ -221,7 +240,7 @@ inline bool configs_safe(mz_zip_archive& zip, std::string& why)
             return false;
         }
         const std::string name = norm_entry(stat.m_filename);
-        if (name.compare(0, 9, "metadata/") != 0 || !ends_with(name, ".config"))
+        if (!settings_entry(name))
             continue;
         size_t size = 0;
         void*  data = mz_zip_reader_extract_to_heap(&zip, i, &size, 0);
