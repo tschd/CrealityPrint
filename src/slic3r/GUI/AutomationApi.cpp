@@ -16,6 +16,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r_version.h"
 #include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/Format/objparser.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -792,27 +793,46 @@ bool active_post_process()
     return false;
 }
 
-// load_obj() calls exists() on each mtllib name (OBJ.cpp:61): a UNC name makes
-// Windows contact that server. Only a plain relative name is safe.
+// A name an OBJ or MTL file gives to another file. load_obj() calls exists() on
+// each mtllib name (OBJ.cpp:61) and each map_Kd name (OBJ.cpp:352-356): a UNC name
+// makes Windows contact that server. Only a plain relative name is safe.
+bool plain_relative_name(const std::string& name)
+{
+    if (name.empty())
+        return true;
+    return name[0] != '/' && name[0] != '\\' && name.find(':') == std::string::npos &&
+           name.find("..") == std::string::npos;
+}
+
+// Checks the values the loader itself parses (ObjParser), so a line ending or
+// whitespace trick cannot make the check and the loader read different names.
 bool obj_safe(const boost::filesystem::path& file, std::string& why)
 {
-    boost::nowide::ifstream in(boost::nowide::narrow(file.wstring()).c_str());
-    if (!in) {
+    const std::string     file_utf8 = boost::nowide::narrow(file.wstring());
+    ObjParser::ObjData    data;
+    if (!ObjParser::objparse(file_utf8.c_str(), data)) {
         why = "The OBJ file cannot be read.";
         return false;
     }
-    std::string line;
-    while (std::getline(in, line)) {
-        boost::algorithm::trim(line);
-        if (line.rfind("mtllib", 0) != 0)
-            continue;
-        const std::string name = boost::algorithm::trim_copy(line.substr(6));
-        if (name.empty())
-            continue;
-        if (name[0] == '/' || name[0] == '\\' || name.find(':') != std::string::npos ||
-            name.find("..") != std::string::npos) {
-            why = "The OBJ file names a material file outside its folder (mtllib " + name + ").";
+    for (const std::string& mtl : data.mtllibs) {
+        if (!plain_relative_name(mtl)) {
+            why = "The OBJ file names a material file outside its folder (mtllib " + mtl + ").";
             return false;
+        }
+        if (mtl.empty())
+            continue;
+        const boost::filesystem::path mtl_path = file.parent_path() / boost::filesystem::path(boost::nowide::widen(mtl));
+        boost::system::error_code     ec;
+        if (!boost::filesystem::is_regular_file(mtl_path, ec))
+            continue;  // the loader skips a missing material file
+        ObjParser::MtlData mtl_data;
+        if (!ObjParser::mtlparse(boost::nowide::narrow(mtl_path.wstring()).c_str(), mtl_data))
+            continue;
+        for (const auto& entry : mtl_data.new_mtl_unmap) {
+            if (entry.second && !plain_relative_name(entry.second->map_Kd)) {
+                why = "The material file names a texture outside its folder (map_Kd " + entry.second->map_Kd + ").";
+                return false;
+            }
         }
     }
     return true;

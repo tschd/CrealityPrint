@@ -295,6 +295,13 @@ foreach ($k in $bad.Keys) {
 Set-Content "$jobs\unc-mtl.obj" "mtllib \\automation-smoke.invalid\x\a.mtl`nv 0 0 0`nv 1 0 0`nv 0 1 0`nf 1 2 3"
 $r = Call POST models ('{"paths":["' + (J "$jobs\unc-mtl.obj") + '"]}')
 Check 'OBJ with a UNC mtllib -> 400' ($r.code -eq 400) "got $($r.code) $($r.body)"
+Set-Content "$jobs\cr-mtl.obj" -NoNewline "v 0 0 0`rv 1 0 0`rmtllib \\automation-smoke.invalid\x\a.mtl`rv 0 1 0`rf 1 2 3`r"
+$r = Call POST models ('{"paths":["' + (J "$jobs\cr-mtl.obj") + '"]}')
+Check 'OBJ with CR line ends and a UNC mtllib -> 400' ($r.code -eq 400) "got $($r.code) $($r.body)"
+Set-Content "$jobs\unc-tex.mtl" "newmtl m`nmap_Kd \\automation-smoke.invalid\x\t.png"
+Set-Content "$jobs\unc-tex.obj" "mtllib unc-tex.mtl`nusemtl m`nv 0 0 0`nv 1 0 0`nv 0 1 0`nf 1 2 3"
+$r = Call POST models ('{"paths":["' + (J "$jobs\unc-tex.obj") + '"]}')
+Check 'OBJ with a UNC map_Kd texture -> 400' ($r.code -eq 400) "got $($r.code) $($r.body)"
 cmd /c mklink /J "$jobs\link" C:\Windows | Out-Null
 $r = Call POST models ('{"paths":["' + (J "$jobs\link\win.ini") + '"]}')
 cmd /c rmdir "$jobs\link"
