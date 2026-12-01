@@ -317,6 +317,16 @@ if (Test-Path $pp) {
   Check '3MF with post_process -> 400' ($r.code -eq 400 -and (ErrorCode $r) -eq 'post_process') "got $($r.code) $($r.body)"
 } else { Check '3MF with post_process -> 400' $false "no $pp" }
 
+foreach ($c in @(
+    @('case_entry', '3MF with the project config under another case -> 400'),
+    @('two_projects', '3MF with two project configs -> 400'),
+    @('xml_ref', '3MF with post_process in an XML config as a char ref -> 400'))) {
+  $f = "$jobs\box-$($c[0]).3mf"
+  Copy-Item "$here\automation_smoke_$($c[0]).3mf" $f -Force
+  $r = Call POST models ('{"paths":["' + (J $f) + '"]}')
+  Check $c[1] ($r.code -eq 400 -and (ErrorCode $r) -eq 'post_process') "got $($r.code) $($r.body)"
+}
+
 # A modal dialog
 $r = Call POST debug/dialog '{"seconds":12}'
 Start-Sleep 3
