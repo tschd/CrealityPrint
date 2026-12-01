@@ -222,6 +222,21 @@ bool path_in_job_root(const std::string& raw, boost::filesystem::path& out, std:
         why = "The job root does not exist.";
         return false;
     }
+    // The walk on the path as given, before weakly_canonical: it follows a link,
+    // and a link to a UNC target makes Windows contact that server.
+    {
+        fs::path below = root;
+        auto     given_it = given.begin();
+        for (auto it = root.begin(); it != root.end() && given_it != given.end(); ++it)
+            ++given_it;
+        for (; given_it != given.end(); ++given_it) {
+            below /= *given_it;
+            if (is_link(below)) {
+                why = "A junction or a symlink in the path is refused.";
+                return false;
+            }
+        }
+    }
     const fs::path canonical_root = fs::weakly_canonical(root, ec);
     if (ec) {
         why = "The job root cannot be resolved.";
@@ -252,20 +267,6 @@ bool path_in_job_root(const std::string& raw, boost::filesystem::path& out, std:
         if (is_link(walked)) {
             why = "A junction or a symlink in the path is refused.";
             return false;
-        }
-    }
-    // The same walk on the path as given: weakly_canonical can resolve a link away.
-    {
-        fs::path below = root;
-        auto     given_it = given.begin();
-        for (auto it = root.begin(); it != root.end() && given_it != given.end(); ++it)
-            ++given_it;
-        for (; given_it != given.end(); ++given_it) {
-            below /= *given_it;
-            if (is_link(below)) {
-                why = "A junction or a symlink in the path is refused.";
-                return false;
-            }
         }
     }
     out = canonical;
@@ -821,18 +822,35 @@ bool obj_safe(const boost::filesystem::path& file, std::string& why)
         }
         if (mtl.empty())
             continue;
-        const boost::filesystem::path mtl_path = file.parent_path() / boost::filesystem::path(boost::nowide::widen(mtl));
-        boost::system::error_code     ec;
+        // The loader tries the name against its working folder first (OBJ.cpp:61):
+        // a hit there is a file outside the job root.
+        boost::system::error_code ec;
+        if (boost::filesystem::exists(boost::filesystem::path(boost::nowide::widen(mtl)), ec)) {
+            why = "The material file name " + mtl + " also names a file in the app's folder.";
+            return false;
+        }
+        // Then against the OBJ's folder: the same checks as a model path (no link).
+        boost::filesystem::path mtl_path;
+        if (!path_in_job_root(boost::nowide::narrow((file.parent_path() / boost::nowide::widen(mtl)).wstring()), mtl_path, why))
+            return false;
         if (!boost::filesystem::is_regular_file(mtl_path, ec))
             continue;  // the loader skips a missing material file
         ObjParser::MtlData mtl_data;
         if (!ObjParser::mtlparse(boost::nowide::narrow(mtl_path.wstring()).c_str(), mtl_data))
             continue;
         for (const auto& entry : mtl_data.new_mtl_unmap) {
-            if (entry.second && !plain_relative_name(entry.second->map_Kd)) {
-                why = "The material file names a texture outside its folder (map_Kd " + entry.second->map_Kd + ").";
+            if (!entry.second || entry.second->map_Kd.empty())
+                continue;
+            const std::string& texture = entry.second->map_Kd;
+            if (!plain_relative_name(texture)) {
+                why = "The material file names a texture outside its folder (map_Kd " + texture + ").";
                 return false;
             }
+            // The loader joins a texture name to the OBJ's folder (OBJ.cpp:352-354).
+            boost::filesystem::path texture_path;
+            if (!path_in_job_root(boost::nowide::narrow((file.parent_path() / boost::nowide::widen(texture)).wstring()),
+                                  texture_path, why))
+                return false;
         }
     }
     return true;
