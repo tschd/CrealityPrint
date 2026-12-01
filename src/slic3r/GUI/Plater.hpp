@@ -832,6 +832,7 @@ public:
     bool is_background_process_slicing() const;
     bool export_gcode_to_path(const fs::path& output_path, bool output_path_on_removable_media);
     bool cancel_background_slicing();
+    bool is_export_scheduled() const; // creality-mcp automation
     //BBS: update slicing context
     void update_slicing_context_to_current_partplate();
     //BBS: show object info

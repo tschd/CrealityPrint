@@ -26024,6 +26024,7 @@ void Plater::set_bed_position(Vec2d& pos) { p->bed.set_position(pos); }
 
 // BBS: is the background process slicing currently
 bool Plater::is_background_process_slicing() const { return p->m_is_slicing; }
+bool Plater::is_export_scheduled() const { return p->background_process.is_export_scheduled(); } // creality-mcp automation
 
 bool Plater::cancel_background_slicing()
 {
