@@ -472,6 +472,7 @@ struct Snapshot
     json        plates  = json::object();
     JobState    slice;
     JobState    exported;
+    std::string override_error;  // the last deferred override apply that failed
 };
 
 std::mutex s_snapshot_mutex;
@@ -559,7 +560,19 @@ json snapshot_status()
         busy = "exporting";
     return {{"app_version", CREALITYPRINT_VERSION}, {"ready", s.ready}, {"project", s.project},
             {"dirty", s.dirty}, {"busy", busy}, {"presets", s.presets}, {"plates", s.plates},
-            {"slice", s.slice.to_json()}, {"export", s.exported.to_json()}};
+            {"slice", s.slice.to_json()}, {"export", s.exported.to_json()},
+            {"override_error", s.override_error}};
+}
+
+// GUI thread only. A model, preset or override change makes the old slice and
+// export results stale: a poll must not report them as the result of the new state.
+void reset_jobs()
+{
+    std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+    if (s_snapshot.slice.state != "running")
+        s_snapshot.slice = JobState();
+    if (s_snapshot.exported.state != "running")
+        s_snapshot.exported = JobState();
 }
 
 // ---- plater events ---------------------------------------------------------
@@ -596,6 +609,7 @@ void on_process_completed(Slic3r::SlicingProcessCompletedEvent& evt)
     wxGetApp().CallAfter([finished, cancelled, message]() {
         if (wxGetApp().is_closing())
             return;
+        try {
         int plate = -1;
         {
             std::lock_guard<std::mutex> lock(s_snapshot_mutex);
@@ -646,6 +660,17 @@ void on_process_completed(Slic3r::SlicingProcessCompletedEvent& evt)
             }
         }
         refresh_snapshot();
+        } catch (const std::exception& e) {
+            // An exception must not reach the wx event loop.
+            BOOST_LOG_TRIVIAL(error) << "automation: process completed handler failed: " << e.what();
+            std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+            if (s_snapshot.slice.state == "running")
+                s_snapshot.slice.fail("internal");
+            if (s_snapshot.exported.state == "running")
+                s_snapshot.exported.fail("internal");
+        } catch (...) {
+            BOOST_LOG_TRIVIAL(error) << "automation: process completed handler failed";
+        }
     });
 }
 
@@ -767,6 +792,32 @@ bool active_post_process()
     return false;
 }
 
+// load_obj() calls exists() on each mtllib name (OBJ.cpp:61): a UNC name makes
+// Windows contact that server. Only a plain relative name is safe.
+bool obj_safe(const boost::filesystem::path& file, std::string& why)
+{
+    boost::nowide::ifstream in(boost::nowide::narrow(file.wstring()).c_str());
+    if (!in) {
+        why = "The OBJ file cannot be read.";
+        return false;
+    }
+    std::string line;
+    while (std::getline(in, line)) {
+        boost::algorithm::trim(line);
+        if (line.rfind("mtllib", 0) != 0)
+            continue;
+        const std::string name = boost::algorithm::trim_copy(line.substr(6));
+        if (name.empty())
+            continue;
+        if (name[0] == '/' || name[0] == '\\' || name.find(':') != std::string::npos ||
+            name.find("..") != std::string::npos) {
+            why = "The OBJ file names a material file outside its folder (mtllib " + name + ").";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool model_extension(const boost::filesystem::path& path)
 {
     static const std::set<std::string> allowed = {".stl", ".obj", ".3mf", ".step", ".stp"};
@@ -791,6 +842,8 @@ GuiResult action_models(const std::vector<std::string>& paths, bool new_project)
             return fail(400, "bad_path", "The file type must be .stl, .obj, .3mf, .step or .stp.");
         if (boost::algorithm::iequals(path.extension().string(), ".3mf") && !project_3mf_safe(path, why))
             return fail(400, "post_process", why);
+        if (boost::algorithm::iequals(path.extension().string(), ".obj") && !obj_safe(path, why))
+            return fail(400, "bad_path", why);
         checked.push_back(path);
     }
     Plater* plater = wxGetApp().plater();
@@ -799,6 +852,7 @@ GuiResult action_models(const std::vector<std::string>& paths, bool new_project)
             return fail(409, "unsaved_changes", "The project has unsaved changes. TS saves or discards them first.");
         plater->new_project(true, true);
     }
+    reset_jobs();
     std::vector<size_t> loaded = plater->load_files(checked);
     json                out    = plates_json();
     out["loaded_count"]        = loaded.size();
@@ -902,11 +956,24 @@ GuiResult action_presets(const std::string& printer, const std::string& process,
         wxGetApp().plater()->update_project_dirty_from_presets();
         bundle->export_selections(*wxGetApp().app_config);
         wxGetApp().sidebar().update_dynamic_filament_list();
+        wxGetApp().sidebar().update_mixed_filament_panel(false);
+        wxGetApp().plater()->reset_scene_filament_source_snapshot();
+        // With one filament, full_config() reads the filament tab's edited preset,
+        // not filament_presets[0]: upstream also selects it in the tab (Plater.cpp:13079-13088).
+        if (!wxGetApp().sidebar().is_multifilament()) {
+            Tab* tab = wxGetApp().get_tab(Preset::TYPE_FILAMENT);
+            if (tab == nullptr || !tab->select_preset(name))
+                return fail(409, "preset_not_selected", "The window did not select '" + name + "'.");
+            if (bundle->filaments.get_selected_preset_name() != name)
+                return fail(500, "preset_mismatch", "The filament tab selected '" +
+                                                        bundle->filaments.get_selected_preset_name() + "', not '" + name + "'.");
+        }
         wxGetApp().plater()->on_config_change(bundle->full_config());
         if (bundle->filament_presets[slot] != name)
             return fail(500, "preset_mismatch", "Filament slot " + std::to_string(slot) + " has '" +
                                                     bundle->filament_presets[slot] + "', not '" + name + "'.");
     }
+    reset_jobs();
     json out           = selected_presets_json();
     out["modal_after"] = modal_open();
     return ok(out);
@@ -962,13 +1029,31 @@ GuiResult action_overrides(const json& body)
     }
     // Reply first: Tab::update() can open a dialog for a value that conflicts
     // with another setting. The next POST then gets 409 modal.
+    reset_jobs();
+    {
+        std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+        s_snapshot.override_error.clear();
+    }
     wxGetApp().CallAfter([delta]() {
         if (wxGetApp().is_closing())
             return;
-        if (Tab* tab = wxGetApp().get_tab(Preset::TYPE_PRINT))
-            tab->load_config(delta);
-        if (Plater* plater = wxGetApp().plater())
-            plater->on_config_change(wxGetApp().preset_bundle->full_config());
+        std::string error;
+        try {
+            if (Tab* tab = wxGetApp().get_tab(Preset::TYPE_PRINT))
+                tab->load_config(delta);
+            if (Plater* plater = wxGetApp().plater())
+                plater->on_config_change(wxGetApp().preset_bundle->full_config());
+        } catch (const std::exception& e) {
+            error = e.what();
+        } catch (...) {
+            error = "unknown exception";
+        }
+        if (!error.empty()) {
+            // An exception must not reach the wx event loop; GET /status shows it.
+            BOOST_LOG_TRIVIAL(error) << "automation: override apply failed: " << error;
+            std::lock_guard<std::mutex> lock(s_snapshot_mutex);
+            s_snapshot.override_error = error;
+        }
         refresh_snapshot();
     });
     return ok({{"changed", changed}});
@@ -1032,12 +1117,23 @@ GuiResult action_export(int plate_index, const std::string& raw_path)
     plater->select_plate(plate_index);
     if (!plate->is_slice_result_ready_for_export())
         return fail(409, "not_sliced", "The plate has no sliced result to export. Slice it first.");
+    // Delete an old file first: "the file exists" is the end signal of the export,
+    // and a hard link would point the write outside the job root.
+    if (boost::filesystem::exists(checked, ec)) {
+        if (!boost::filesystem::is_regular_file(checked, ec))
+            return fail(400, "bad_path", "The path exists and is not a file.");
+        boost::filesystem::remove(checked, ec);
+        if (ec)
+            return fail(409, "file_in_use", "The old file cannot be replaced: " + ec.message());
+    }
     const std::string path_utf8 = boost::nowide::narrow(checked.wstring());
     {
         std::lock_guard<std::mutex> lock(s_snapshot_mutex);
         s_snapshot.exported.start(plate_index, path_utf8);
     }
-    if (!plater->export_gcode_to_path(checked, false)) {
+    // export_gcode() returns with no export for an invalid update or another export
+    // (Plater.cpp:11897-11908); only the GUI thread clears the export path.
+    if (!plater->export_gcode_to_path(checked, false) || !plater->is_export_scheduled()) {
         std::lock_guard<std::mutex> lock(s_snapshot_mutex);
         s_snapshot.exported = JobState();
         return fail(409, "export_not_started", "The window did not start the export.");

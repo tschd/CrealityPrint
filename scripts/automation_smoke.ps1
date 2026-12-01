@@ -204,7 +204,7 @@ $r = Call GET nothing
 Check 'unknown route -> 404' ($r.code -eq 404) "got $($r.code)"
 $r = Call GET status
 $st = $null; try { $st = $r.body | ConvertFrom-Json } catch {}
-$fields = 'app_version', 'project', 'dirty', 'busy', 'presets', 'plates', 'slice', 'export'
+$fields = 'app_version', 'project', 'dirty', 'busy', 'presets', 'plates', 'slice', 'export', 'override_error'
 $missing = @($fields | Where-Object { -not ($st.PSObject.Properties.Name -contains $_) })
 Check 'GET status -> 200 with each field' ($r.code -eq 200 -and $missing.Count -eq 0) "got $($r.code), missing: $($missing -join ',')"
 
@@ -231,8 +231,9 @@ Copy-Item "$here\automation_smoke_cube.stl" "$jobs\cube.stl" -Force -ErrorAction
 if (-not (Test-Path "$jobs\cube.stl")) { throw "No test cube: put cube.stl in $jobs" }
 $printer = 'Creality K2 Plus 0.4 nozzle'
 $process = '0.20mm Standard @Creality K2 Plus 0.4 nozzle'
+$filament = 'CR-PETG @Creality K2 Plus 0.4 nozzle'
 
-$r = Call POST presets ('{"printer":"' + $printer + '","process":"' + $process + '"}')
+$r = Call POST presets ('{"printer":"' + $printer + '","process":"' + $process + '","filaments":["' + $filament + '"]}')
 Check 'presets K2 Plus + 0.20mm Standard -> 200' ($r.code -eq 200 -and (Field $r 'process') -eq $process) "got $($r.code) $($r.body)"
 $r = Call POST presets '{"process":"0.16mm Optimal @Creality K2 Plus 0.4 nozzle"}'
 $close = $null; try { $close = ($r.body | ConvertFrom-Json).error.close_matches } catch {}
@@ -271,6 +272,13 @@ Check 'export -> 200 started' ($r.code -eq 200) "got $($r.code) $($r.body)"
 $r = Wait-Job export 150
 Check 'export ends in state done' ((Field $r 'state') -eq 'done') $r.body
 Check 'the G-code file exists and is not empty' ((Test-Path $out) -and (Get-Item $out).Length -gt 0)
+$fid = Select-String -Path $out -Pattern '^; filament_settings_id = ' -List
+Check 'the G-code uses the selected filament' ($fid -and $fid.Line -match [regex]::Escape($filament)) "$($fid.Line)"
+$before = (Get-Item $out).LastWriteTimeUtc
+Start-Sleep 1
+$r = Call POST export ('{"plate":0,"path":"' + (J $out) + '"}')
+$r = Wait-Job export 150
+Check 'export over an old file ends in state done with a new file' ((Field $r 'state') -eq 'done' -and (Get-Item $out).LastWriteTimeUtc -gt $before) $r.body
 
 # Paths
 $bad = [ordered]@{
@@ -283,6 +291,10 @@ foreach ($k in $bad.Keys) {
   $r = Call POST models ('{"paths":["' + (J $bad[$k]) + '"]}')
   Check "$k -> 400" ($r.code -eq 400) "got $($r.code) $($r.body)"
 }
+# The name is refused before any file-system call: no SMB contact (.invalid does not resolve).
+Set-Content "$jobs\unc-mtl.obj" "mtllib \\automation-smoke.invalid\x\a.mtl`nv 0 0 0`nv 1 0 0`nv 0 1 0`nf 1 2 3"
+$r = Call POST models ('{"paths":["' + (J "$jobs\unc-mtl.obj") + '"]}')
+Check 'OBJ with a UNC mtllib -> 400' ($r.code -eq 400) "got $($r.code) $($r.body)"
 cmd /c mklink /J "$jobs\link" C:\Windows | Out-Null
 $r = Call POST models ('{"paths":["' + (J "$jobs\link\win.ini") + '"]}')
 cmd /c rmdir "$jobs\link"
